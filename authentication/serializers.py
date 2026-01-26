@@ -7,7 +7,11 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from common.constants import RedirectionURLConstant
 from tenant.models import Tenant, TenantRole, TenantRolePermissions
 
+<<<<<<< Updated upstream
 from .models import User, UserPreferences
+=======
+from .models import User
+>>>>>>> Stashed changes
 
 
 class UserCreateSerializer(serializers.ModelSerializer):
@@ -85,6 +89,7 @@ class UserDetailSerializer(serializers.ModelSerializer):
         return []
 
     def get_profile_picture(self, obj):
+<<<<<<< Updated upstream
         """
         Returns the URL of the profile picture associated with the tenant if it exists.
         For admins (or non-tenants), returns None.
@@ -93,6 +98,13 @@ class UserDetailSerializer(serializers.ModelSerializer):
             tenant = Tenant.objects.filter(tenant=obj).first()
             if tenant and tenant.company and tenant.company.profile_picture:
                 return f"{RedirectionURLConstant.PUBLIC_DOMAIN}{tenant.company.profile_picture.url}"
+=======
+        if obj.is_tenant:
+            tenant = Tenant.objects.filter(tenant=obj).first()
+            if tenant and tenant.company and tenant.company.profile_picture:
+                request = self.context.get("request")
+                return request.build_absolute_uri(tenant.company.profile_picture.url)
+>>>>>>> Stashed changes
         return None
 
     def get_company_name(self, obj):
