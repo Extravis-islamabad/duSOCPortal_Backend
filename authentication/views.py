@@ -22,6 +22,7 @@ from rest_framework_simplejwt.views import TokenViewBase
 
 from authentication.permissions import IsAdminUser
 from authentication.saml import (
+    PORTAL_ADMIN,
     callback_url_for,
     extract_identity,
     get_sp_metadata,
@@ -1466,6 +1467,75 @@ class SAMLLoginAPIView(APIView):
             return _saml_error_redirect("sso_unavailable", portal)
 
 
+def _provision_admin_from_ldap(username: str):
+    """
+    Create an admin portal account on first SSO login, from the user's AD groups.
+
+    AdminLoginAPIView does this when an administrator first signs in with a
+    password. Without the same step on the SSO path, an administrator who is
+    in the correct AD group but has never used the password form would be
+    refused - the account simply would not exist yet.
+
+    The groups are read from LDAP rather than from the assertion, so the IdP
+    needs no extra attribute configured, and the role hierarchy is the same
+    one the password path applies.
+
+    Returns the new user, or None when the user is in no group that grants
+    portal access - in which case the caller reports user_not_provisioned,
+    exactly as before.
+    """
+    try:
+        user_groups = LDAP.fetch_user_groups(
+            username=username,
+            base_dn=LDAPConstants.ADMIN_BASE_DN,
+            ldap_server=LDAPConstants.ADMIN_LDAP_SERVERS[0],
+            ldap_port=LDAPConstants.LDAP_PORT,
+            bind_user=LDAPConstants.LDAP_BIND_USER,
+            bind_domain=LDAPConstants.ADMIN_BIND_DOMAIN,
+            bind_password=LDAPConstants.LDAP_BIND_PASSWORD,
+        )
+    except Exception as e:
+        # A directory that cannot be reached must not grant access, so this
+        # is logged and treated as "no account", never as "allow".
+        logger.error(
+            f"_provision_admin_from_ldap could not read groups for "
+            f"'{username}': {e}"
+        )
+        return None
+
+    user_groups = user_groups or []
+
+    # Highest privilege wins, the same precedence AdminLoginAPIView applies.
+    if RBACConstants.SUPER_ADMIN_GROUP in user_groups:
+        flags = {"is_super_admin": True}
+        assigned_role = RBACConstants.SUPER_ADMIN_GROUP
+    elif RBACConstants.ADMIN_GROUP in user_groups:
+        flags = {"is_admin": True}
+        assigned_role = RBACConstants.ADMIN_GROUP
+    elif RBACConstants.READ_ONLY_USER_GROUP in user_groups:
+        flags = {"is_read_only": True}
+        assigned_role = RBACConstants.READ_ONLY_USER_GROUP
+    else:
+        logger.warning(
+            f"_provision_admin_from_ldap '{username}' authenticated at the IdP "
+            f"but is in no portal group; groups seen: {user_groups}"
+        )
+        return None
+
+    user = User.objects.create(
+        username=username,
+        name=username,
+        is_active=True,
+        is_deleted=False,
+        **flags,
+    )
+    logger.info(
+        f"_provision_admin_from_ldap created admin user '{username}' on first "
+        f"SSO login with role: {assigned_role}"
+    )
+    return user
+
+
 def _saml_error_redirect(code: str, portal: str) -> HttpResponseRedirect:
     """
     Send the browser back to the originating portal with an error code.
@@ -1557,15 +1627,40 @@ class SAMLAcsAPIView(APIView):
             return _saml_error_redirect("missing_username", portal)
 
         try:
+            # Each portal is looked up the way its password endpoint looks
+            # users up: AdminLoginAPIView matches on username alone, while
+            # UserLoginAPIView also accepts the email address. Widening the
+            # admin match to email would let an assertion whose username
+            # happened to equal another user's email sign in as that user;
+            # narrowing the tenant match would refuse tenants whose portal
+            # record is found by email today.
+            if portal == PORTAL_ADMIN:
+                lookup = Q(username__iexact=username)
+            else:
+                lookup = Q(username__iexact=username) | Q(email__iexact=username)
+
             user = User.objects.filter(
-                Q(username__iexact=username) | Q(email__iexact=username),
+                lookup,
                 is_active=True,
                 is_deleted=False,
             ).first()
+
+            if user is None and portal == PORTAL_ADMIN:
+                # First SSO login for an admin who has never used the password
+                # form. AdminLoginAPIView creates the account from the user's
+                # AD groups on first login; without the same step here, an
+                # administrator in the correct group would be refused by SSO
+                # purely because they had not signed in with a password first.
+                # The groups are read from LDAP rather than from the assertion,
+                # so this needs nothing from the IdP and reuses the same lookup
+                # and the same role hierarchy as the password path.
+                user = _provision_admin_from_ldap(username)
+
             if user is None:
-                # The IdP authenticated them, but they have no portal account.
-                # An onboarding task, not a configuration fault - the frontend
-                # reports these two cases differently.
+                # The IdP authenticated them, but they have no portal account
+                # and no group that would grant one. An onboarding task, not a
+                # configuration fault - the frontend reports these two cases
+                # differently.
                 logger.warning(
                     f"SAMLAcsAPIView.post no active portal user for '{username}'"
                 )

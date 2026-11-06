@@ -99,3 +99,109 @@ class ResolvePortalTests(SimpleTestCase):
         for value in ("https://evil.com", "//evil.com", "ADMIN\x00", None, ""):
             with self.subTest(value=repr(value)):
                 self.assertEqual(resolve_portal(value), PORTAL_CLIENT)
+
+
+class ProvisionAdminFromLdapTests(SimpleTestCase):
+    """
+    First-SSO-login provisioning for admins.
+
+    AdminLoginAPIView creates the portal account from the user's AD groups the
+    first time they sign in with a password. The SSO path has to do the same,
+    or an administrator in the correct group is refused purely because they
+    have never used the password form.
+
+    The group lookup and User.objects.create are patched out, so these run
+    without a database and without a directory.
+    """
+
+    def _call(self, groups, create):
+        from unittest.mock import patch
+
+        from authentication import views
+
+        with patch.object(views.LDAP, "fetch_user_groups", return_value=groups):
+            with patch.object(views.User, "objects") as objects:
+                objects.create.side_effect = create
+                return views._provision_admin_from_ldap("Portal.TestX")
+
+    def _flags_for(self, groups):
+        captured = {}
+
+        def create(**kwargs):
+            captured.update(kwargs)
+            return object()
+
+        self._call(groups, create)
+        return captured
+
+    def test_super_admin_group_creates_super_admin(self):
+        from common.constants import RBACConstants
+
+        flags = self._flags_for([RBACConstants.SUPER_ADMIN_GROUP])
+        self.assertTrue(flags.get("is_super_admin"))
+        self.assertFalse(flags.get("is_admin", False))
+        self.assertFalse(flags.get("is_read_only", False))
+
+    def test_admin_group_creates_admin(self):
+        from common.constants import RBACConstants
+
+        flags = self._flags_for([RBACConstants.ADMIN_GROUP])
+        self.assertTrue(flags.get("is_admin"))
+        self.assertFalse(flags.get("is_super_admin", False))
+
+    def test_read_only_group_creates_read_only(self):
+        from common.constants import RBACConstants
+
+        flags = self._flags_for([RBACConstants.READ_ONLY_USER_GROUP])
+        self.assertTrue(flags.get("is_read_only"))
+        self.assertFalse(flags.get("is_admin", False))
+
+    def test_highest_privilege_wins(self):
+        """A user in several groups gets the strongest, as on the password path."""
+        from common.constants import RBACConstants
+
+        flags = self._flags_for(
+            [
+                RBACConstants.READ_ONLY_USER_GROUP,
+                RBACConstants.ADMIN_GROUP,
+                RBACConstants.SUPER_ADMIN_GROUP,
+            ]
+        )
+        self.assertTrue(flags.get("is_super_admin"))
+        self.assertFalse(flags.get("is_admin", False))
+        self.assertFalse(flags.get("is_read_only", False))
+
+    def test_no_valid_group_creates_nothing(self):
+        created = []
+
+        def create(**kwargs):
+            created.append(kwargs)
+            return object()
+
+        result = self._call(["Domain Users", "CSOC_SOMETHING_ELSE"], create)
+        self.assertIsNone(result)
+        self.assertEqual(created, [], "a user outside every portal group was created")
+
+    def test_empty_group_list_creates_nothing(self):
+        created = []
+
+        def create(**kwargs):
+            created.append(kwargs)
+            return object()
+
+        self.assertIsNone(self._call([], create))
+        self.assertEqual(created, [])
+
+    def test_directory_failure_denies_rather_than_grants(self):
+        """An unreachable directory must never be read as 'allow'."""
+        from unittest.mock import patch
+
+        from authentication import views
+
+        with patch.object(
+            views.LDAP, "fetch_user_groups", side_effect=Exception("LDAP down")
+        ):
+            with patch.object(views.User, "objects") as objects:
+                result = views._provision_admin_from_ldap("Portal.TestX")
+                self.assertIsNone(result)
+                objects.create.assert_not_called()
