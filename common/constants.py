@@ -359,48 +359,68 @@ class CortexSOARConstants:
 
 class FortiSOARConstants:
     TENANT_ENDPOINT = "api/3/tenants"
-    ALERTS_ENDPOINT = "api/3/alerts"
-    LIMIT = 1000
 
-    # Incremental collection. _get_alerts() asks FortiSOAR for only the alerts
-    # modified since our high-water mark instead of the full history. The query
-    # parameter name is kept here because it is the one thing in this change
-    # that depends on the remote API's filter syntax - if FortiSOAR expects a
-    # different spelling, this is the only line that needs to change.
-    # Incremental collection goes through the structured query endpoint, not
-    # the GET collection endpoint. Every GET operator spelling was tried
-    # against the live API and none works: "modifyDate[gt]" and "gt[modifyDate]"
-    # are rejected as unknown fields, "modifyDate__gt" and "modifyDate.gt"
-    # return 500, and "modifyDate[$gt]" and "$filter[modifyDate][gt]" return
-    # 200 while silently ignoring the filter - the worst outcome, since it
-    # looks like it worked. Plain "modifyDate=<value>" filters on equality, so
-    # the field itself is filterable; only operators need the query endpoint.
-    #
-    # Verified on CDC-Mey-AEP: 25,418 alerts unfiltered, 352 with a modifyDate
-    # filter of 2026-10-27T00:00:00Z.
+    # Alerts are collected only through the structured query endpoint, with
+    # the tenant and modifyDate filters in the request body. The GET
+    # collection endpoint has no working "greater than" operator, and a
+    # tenant filter passed as a query parameter is silently dropped.
     ALERTS_QUERY_ENDPOINT = "api/query/alerts"
-    INCREMENTAL_ENABLED = True
-
-    # Field names and operator as the query endpoint accepts them. The tenant
-    # filter MUST travel in the request body: passed as a query parameter it is
-    # silently dropped and the response covers every tenant.
     QUERY_TENANT_FIELD = "tenant__name"
     QUERY_MODIFIED_FIELD = "modifyDate"
     QUERY_GREATER_THAN = "gt"
 
-    # Overlap between the window we request and what we already hold, so an
-    # alert modified while a sweep was in flight cannot fall between two runs.
+    # --- Load limits -------------------------------------------------------
+    # In December 2026 the sync overloaded the customer's FortiSOAR: it kept
+    # polling every tenant every 5 minutes while FortiSOAR answered 401, and
+    # slow sweeps outlived their lock and ran in parallel. Every limit below
+    # exists to make that impossible, whatever FortiSOAR does.
+
+    # Kill switch for the scheduled sync. Off unless explicitly enabled, so a
+    # deployment never starts calling FortiSOAR by accident. Integration
+    # validation (one request when an admin saves the integration) is not
+    # affected.
+    SYNC_ENABLED = os.getenv("FORTISOAR_SYNC_ENABLED", "false").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+    # Hard cap on requests to one FortiSOAR host per clock hour, counting
+    # every request this code makes. Past it, calls are refused until the
+    # next hour.
+    MAX_REQUESTS_PER_HOUR = int(os.getenv("FORTISOAR_MAX_REQUESTS_PER_HOUR", "120"))
+
+    SYNC_INTERVAL_MINUTES = 15
+    TENANT_REFRESH_SECONDS = 60 * 60
+
+    LIMIT = 200
+    MAX_PAGES = 5
+    REQUEST_TIMEOUT = 30
+    REQUEST_DELAY_SECONDS = 1
+
+    # Back-off. A rejected key will not fix itself, so auth failures stop all
+    # calls with that key for an hour. Any other failure (5xx, 429, timeout,
+    # connection error) stops all calls to the host, doubling each time.
+    AUTH_FAILURE_BACKOFF_SECONDS = 60 * 60
+    FAILURE_BACKOFF_BASE_SECONDS = 15 * 60
+    FAILURE_BACKOFF_MAX_SECONDS = 4 * 60 * 60
+
+    # A tenant with no high-water mark yet is collected from this far back
+    # rather than from the beginning of its history.
+    INITIAL_LOOKBACK_DAYS = 7
+
+    # Overlap between the window we request and the mark, so an alert changed
+    # while a sweep was in flight is not missed. Not applied while a tenant is
+    # still catching up on a backlog (see forti_soar_tasks).
     WATERMARK_OVERLAP_MINUTES = 15
 
-    # Hard ceiling on pagination. At LIMIT=1000 this is 100k alerts, far above
-    # any real incremental window, and it stops a misbehaving or unfiltered
-    # response from paging without bound against a production SOAR.
-    MAX_PAGES = 100
-
-    # A single tenant's sweep has been observed taking 15 minutes. The lock is
-    # held for longer than the worst observed run so a slow sweep cannot be
-    # re-entered by the next scheduled tick.
-    TENANT_SYNC_LOCK_SECONDS = 25 * 60
+    # One tenant's run is at most MAX_PAGES requests of REQUEST_TIMEOUT plus
+    # the delay between them, well under the soft limit. The lock outlives
+    # the hard limit, so a run is always killed before its lock can expire
+    # and let a second run start.
+    TENANT_TASK_SOFT_TIME_LIMIT = 10 * 60
+    TENANT_TASK_TIME_LIMIT = 11 * 60
+    TENANT_SYNC_LOCK_SECONDS = 15 * 60
 
 
 class AdminWebsocketConstants:

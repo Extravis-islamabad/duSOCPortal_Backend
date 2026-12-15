@@ -42,7 +42,6 @@ from tenant.views import (
     TenantCortexSOARIncidentsAPIView,
     TenantITSMTicketDetailView,
     TenantITSMTicketsView,
-    TestView,
     TopLogSourcesAPIView,
     TotalAssetsByTenantAPIView,
     TotalTicketsByTenantAPIView,
@@ -153,7 +152,6 @@ urlpatterns = [
         AlertListView.as_view(),
         name="get-threat-intelligence",
     ),
-    path("test/", TestView.as_view(), name="test"),
     path(
         "api/recent-incidents/",
         RecentIncidentsView.as_view(),

@@ -1,14 +1,27 @@
+import hashlib
 import time
-from datetime import datetime, timezone
-from urllib.parse import parse_qs, urlparse
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import requests
+from django.core.cache import cache
 from django.db import transaction
 from loguru import logger
 
 from common.constants import EnvConstants, FortiSOARConstants, SSLConstants
 from tenant.models import DUFortiSOARIncidentModel, DUFortiSOARTenants
+
+
+class FortiSOARUnavailable(Exception):
+    """FortiSOAR was not called, or the call failed, and it is now backed off."""
+
+
+@dataclass
+class AlertBatch:
+    alerts: list
+    complete: bool
+    ascending: bool
 
 
 class FortiSOAR:
@@ -188,256 +201,214 @@ class FortiSOAR:
         except (TypeError, ValueError):
             return None
 
-    def _get_tenants(self, timeout=SSLConstants.TIMEOUT):
-        """
-        Fetches the list of tenants from the FortiSOAR endpoint.
+    # --- Guarded transport -------------------------------------------------
+    #
+    # Every request to FortiSOAR goes through _request(). It refuses to call
+    # while the host or key is backed off or the hourly budget is spent, and
+    # backs off after any failure. Nothing else in this class may call
+    # requests directly.
 
-        This method sends an HTTP GET request to the FortiSOAR tenant management API endpoint
-        to retrieve the list of tenants. It uses HTTP basic authentication with the credentials
-        set in the FortiSOARConstants. If the request is successful, it returns the parsed JSON
-        response. If the request fails or an exception occurs, it logs an error and returns an
-        empty dictionary.
+    def _host(self):
+        return f"{self.ip_address}:{self.port}"
 
-        :param timeout: The timeout in seconds for the HTTP request.
-        :return: A dictionary containing tenant information if the request is successful, otherwise an empty dictionary.
-        :raises: Logs any exceptions that occur during the request.
-        """
-        start = time.time()
-        logger.info(f"FortiSOAR._get_tenants() started : {start}")
-        endpoint = f"{self.base_url}/{FortiSOARConstants.TENANT_ENDPOINT}"
+    def _key_fingerprint(self):
+        return hashlib.sha256(str(self.token).encode("utf-8")).hexdigest()[:12]
+
+    def _host_backoff_key(self):
+        return f"forti_soar:backoff:host:{self._host()}"
+
+    def _auth_backoff_key(self):
+        return f"forti_soar:backoff:auth:{self._host()}:{self._key_fingerprint()}"
+
+    def _failure_count_key(self):
+        return f"forti_soar:failures:{self._host()}"
+
+    def _budget_key(self):
+        hour = datetime.now(timezone.utc).strftime("%Y%m%d%H")
+        return f"forti_soar:budget:{self._host()}:{hour}"
+
+    def blocked_reason(self):
+        """Why calls are currently refused, or None if they are allowed."""
+        for key, what in (
+            (self._auth_backoff_key(), "the API key was rejected"),
+            (self._host_backoff_key(), "FortiSOAR recently failed"),
+        ):
+            until = cache.get(key)
+            if until:
+                return f"{what}; backed off until {until}"
+        return None
+
+    def _back_off(self, reason, auth):
+        if auth:
+            key = self._auth_backoff_key()
+            delay = FortiSOARConstants.AUTH_FAILURE_BACKOFF_SECONDS
+        else:
+            key = self._host_backoff_key()
+            count_key = self._failure_count_key()
+            cache.add(count_key, 0, timeout=24 * 60 * 60)
+            failures = cache.incr(count_key)
+            delay = min(
+                FortiSOARConstants.FAILURE_BACKOFF_BASE_SECONDS * 2 ** (failures - 1),
+                FortiSOARConstants.FAILURE_BACKOFF_MAX_SECONDS,
+            )
+        until = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
+        cache.set(key, until, timeout=delay)
+        logger.error(
+            f"FortiSOAR {self._host()}: {reason}. No requests will be sent "
+            f"{'with this API key ' if auth else ''}until {until}."
+        )
+
+    def _request(self, method, url, timeout=None, **kwargs):
+        blocked = self.blocked_reason()
+        if blocked:
+            raise FortiSOARUnavailable(
+                f"Not calling FortiSOAR {self._host()}: {blocked}"
+            )
+
+        budget_key = self._budget_key()
+        cache.add(budget_key, 0, timeout=2 * 60 * 60)
+        used = cache.incr(budget_key)
+        if used > FortiSOARConstants.MAX_REQUESTS_PER_HOUR:
+            raise FortiSOARUnavailable(
+                f"Not calling FortiSOAR {self._host()}: the budget of "
+                f"{FortiSOARConstants.MAX_REQUESTS_PER_HOUR} requests this hour is spent"
+            )
+
+        time.sleep(FortiSOARConstants.REQUEST_DELAY_SECONDS)
+
+        kwargs.setdefault("headers", self.headers)
+        kwargs.setdefault("verify", SSLConstants.VERIFY)
+        if EnvConstants.LOCAL:
+            kwargs.setdefault(
+                "proxies",
+                {"http": "http://127.0.0.1:8080", "https": "http://127.0.0.1:8080"},
+            )
         try:
-            if EnvConstants.LOCAL:
-                proxies = {
-                    "http": "http://127.0.0.1:8080",
-                    "https": "http://127.0.0.1:8080",
-                }
-                response = requests.get(
-                    endpoint,
-                    headers=self.headers,
-                    verify=SSLConstants.VERIFY,
-                    proxies=proxies,
-                    timeout=timeout,
-                )
-            else:
-                response = requests.get(
-                    endpoint,
-                    headers=self.headers,
-                    verify=SSLConstants.VERIFY,
-                    timeout=timeout,
-                )
-        except Exception as e:
-            logger.error(f"FortiSOAR._get_tenants() failed with exception : {str(e)}")
-            raise Exception(
-                f"FortiSOAR._get_tenants() failed with exception : {str(e)}"
+            response = requests.request(
+                method,
+                url,
+                timeout=timeout or FortiSOARConstants.REQUEST_TIMEOUT,
+                **kwargs,
+            )
+        except requests.RequestException as e:
+            self._back_off(f"request failed ({type(e).__name__}: {e})", auth=False)
+            raise FortiSOARUnavailable(f"FortiSOAR request failed: {e}") from e
+
+        if response.status_code in (401, 403):
+            self._back_off(f"HTTP {response.status_code} for {url}", auth=True)
+            raise FortiSOARUnavailable(
+                f"FortiSOAR rejected the API key (HTTP {response.status_code})"
             )
         if response.status_code != 200:
-            logger.warning(
-                f"FortiSOAR._get_tenants() return the status code {response.status_code}"
-            )
-            raise Exception(
-                f"FortiSOAR._get_tenants() return the status code {response.status_code}"
+            self._back_off(f"HTTP {response.status_code} for {url}", auth=False)
+            raise FortiSOARUnavailable(
+                f"FortiSOAR returned HTTP {response.status_code} for {url}"
             )
 
-        data = response.json()
-        return data
+        cache.delete(self._failure_count_key())
+        return response
 
-    def _get_alerts(
-        self,
-        tenant_name: str,
-        modified_after=None,
-        timeout=SSLConstants.TIMEOUT,
-    ):
+    def _get_tenants(self, timeout=None):
         """
-        Fetches the list of alerts from the FortiSOAR endpoint.
+        Fetches the list of tenants from FortiSOAR (one request).
 
-        This method sends an HTTP GET request to the FortiSOAR alerts API endpoint
-        to retrieve the list of alerts for a given tenant. It uses HTTP basic authentication
-        with the credentials set in the FortiSOARConstants. If the request is successful, it returns
-        the parsed JSON response. If the request fails or an exception occurs, it logs an error
-        and returns an empty dictionary.
-
-        :param tenant_name: The name of the tenant.
-        :param modified_after: When set, only alerts modified at or after this
-            datetime are requested. Without it the full alert history is
-            fetched, which for a large tenant is tens of thousands of records
-            over dozens of paginated requests on every run.
-        :param timeout: The timeout for the request in seconds.
-        :return: A dictionary containing alert information if the request is successful, otherwise an empty dictionary.
-        :raises: Logs any exceptions that occur during the request.
+        :raises FortiSOARUnavailable: if FortiSOAR is backed off, over budget
+            or the request fails.
         """
-        start = time.time()
-        logger.info(f"FortiSOAR._get_alerts() started : {start}")
-        page = 1
+        logger.info(f"FortiSOAR._get_tenants() from {self._host()}")
+        endpoint = f"{self.base_url}/{FortiSOARConstants.TENANT_ENDPOINT}"
+        return self._request("get", endpoint, timeout=timeout).json()
+
+    def _get_alerts(self, tenant_name: str, modified_after, timeout=None):
+        """
+        Fetches one tenant's alerts modified after ``modified_after``, oldest
+        first, in at most MAX_PAGES requests.
+
+        Oldest-first means a run that stops early has collected a contiguous
+        slice from the start of the window, so the high-water mark can move to
+        the newest alert collected and the next run continues from there.
+
+        :return: ``AlertBatch`` with the alerts, whether the window was
+            collected completely, and whether the response really was
+            oldest-first.
+        :raises FortiSOARUnavailable: as for ``_request``.
+        """
+        endpoint = f"{self.base_url}/{FortiSOARConstants.ALERTS_QUERY_ENDPOINT}"
         limit = FortiSOARConstants.LIMIT
-        last_page = None
-        all_alerts = []
-
-        incremental = (
-            modified_after is not None and FortiSOARConstants.INCREMENTAL_ENABLED
+        body = {
+            "logic": "AND",
+            "filters": [
+                {
+                    "field": FortiSOARConstants.QUERY_TENANT_FIELD,
+                    "operator": "eq",
+                    "value": tenant_name,
+                },
+                {
+                    "field": FortiSOARConstants.QUERY_MODIFIED_FIELD,
+                    "operator": FortiSOARConstants.QUERY_GREATER_THAN,
+                    "value": modified_after.isoformat(),
+                },
+            ],
+            "sort": [
+                {"field": FortiSOARConstants.QUERY_MODIFIED_FIELD, "direction": "ASC"}
+            ],
+        }
+        logger.info(
+            f"FortiSOAR._get_alerts() {tenant_name}: alerts modified after "
+            f"{modified_after.isoformat()}"
         )
 
-        if incremental:
-            # The structured query endpoint, because the GET collection
-            # endpoint has no working "greater than" operator. Both filters
-            # travel in the body - the tenant filter is silently dropped if
-            # passed as a query parameter, which would return every tenant's
-            # alerts under one tenant's name.
-            base_endpoint = (
-                f"{self.base_url}/{FortiSOARConstants.ALERTS_QUERY_ENDPOINT}"
+        alerts = []
+        seen_ids = set()
+        complete = False
+        ascending = True
+        previous = None
+        pages = 0
+
+        for page in range(1, FortiSOARConstants.MAX_PAGES + 1):
+            pages = page
+            response = self._request(
+                "post",
+                endpoint,
+                params={"$limit": limit, "$page": page},
+                json=body,
+                timeout=timeout,
             )
-            base_params = {"$limit": limit}
-            query_body = {
-                "logic": "AND",
-                "filters": [
-                    {
-                        "field": FortiSOARConstants.QUERY_TENANT_FIELD,
-                        "operator": "eq",
-                        "value": tenant_name,
-                    },
-                    {
-                        "field": FortiSOARConstants.QUERY_MODIFIED_FIELD,
-                        "operator": FortiSOARConstants.QUERY_GREATER_THAN,
-                        "value": modified_after.isoformat(),
-                    },
-                ],
-                # Newest first, so that once we reach alerts older than the
-                # high-water mark there is nothing further back worth asking
-                # for. The early exit below still verifies the ordering from
-                # the response rather than assuming this was honoured.
-                "sort": [
-                    {
-                        "field": FortiSOARConstants.QUERY_MODIFIED_FIELD,
-                        "direction": "DESC",
-                    }
-                ],
-            }
-            logger.info(
-                f"FortiSOAR._get_alerts() requesting only alerts modified after "
-                f"{modified_after.isoformat()} for {tenant_name}"
-            )
-        else:
-            base_endpoint = f"{self.base_url}/{FortiSOARConstants.ALERTS_ENDPOINT}"
-            base_params = {"tenant__name": tenant_name, "$limit": limit}
-            query_body = None
-            if modified_after is not None:
-                logger.info(
-                    f"FortiSOAR._get_alerts() incremental collection is disabled; "
-                    f"fetching full history for {tenant_name}"
-                )
+            page_alerts = response.json().get("hydra:member", []) or []
 
-        # Only trust the early exit once we have seen that the response really
-        # is newest-first. If FortiSOAR ignores the sort parameter and returns
-        # oldest-first, stopping at the first old page would silently skip
-        # every new alert, so in that case we page through as before.
-        descending_confirmed = False
-
-        while True:
-            params = dict(base_params, **{"$page": page})
-            request_kwargs = {
-                "params": params,
-                "headers": self.headers,
-                "verify": SSLConstants.VERIFY,
-                "timeout": timeout,
-            }
-            if EnvConstants.LOCAL:
-                request_kwargs["proxies"] = {
-                    "http": "http://127.0.0.1:8080",
-                    "https": "http://127.0.0.1:8080",
-                }
-            try:
-                if query_body is not None:
-                    response = requests.post(
-                        base_endpoint, json=query_body, **request_kwargs
-                    )
-                else:
-                    response = requests.get(base_endpoint, **request_kwargs)
-            except Exception as e:
-                logger.error(
-                    f"FortiSOAR._get_alerts() failed with exception : {str(e)} on page {page}"
-                )
-                raise Exception(
-                    f"FortiSOAR._get_alerts() failed with exception : {str(e)}"
-                )
-
-            if response.status_code != 200:
+            fresh = [a for a in page_alerts if a.get("id") not in seen_ids]
+            if page_alerts and not fresh:
+                # The same records again: FortiSOAR is not honouring $page.
+                # Asking for further pages would return them forever.
                 logger.warning(
-                    f"FortiSOAR._get_alerts() returned status code {response.status_code} on page {page}"
+                    f"FortiSOAR._get_alerts() {tenant_name}: page {page} repeats "
+                    f"earlier records, so paging is not honoured. Stopping."
                 )
-                raise Exception(
-                    f"FortiSOAR._get_alerts() return the status code {response.status_code}"
-                )
-
-            data = response.json()
-            page_alerts = data.get("hydra:member", [])
-            all_alerts.extend(page_alerts)
-
-            # Determine last page from hydra:view metadata if available
-            view = data.get("hydra:view") or {}
-            if last_page is None and view.get("hydra:last"):
-                parsed = urlparse(view.get("hydra:last"))
-                qs = parse_qs(parsed.query)
-                last_page_param = qs.get("$page") or qs.get("%24page")
-                if last_page_param:
-                    try:
-                        last_page = int(last_page_param[0])
-                    except (TypeError, ValueError):
-                        last_page = None
-
-            logger.debug(
-                f"FortiSOAR._get_alerts() fetched page {page} with {len(page_alerts)} alerts"
-            )
-
-            if last_page is not None and page >= last_page:
                 break
-            if not page_alerts:
-                break
+            for alert in fresh:
+                seen_ids.add(alert.get("id"))
+                current = self.parse_modify_date(alert.get("modifyDate"))
+                if current is not None:
+                    if previous is not None and current < previous:
+                        ascending = False
+                    previous = current
+            alerts.extend(fresh)
+
             if len(page_alerts) < limit:
-                # A short page is the last page, so there is no need to spend a
-                # request discovering that the next one is empty. On a small
-                # incremental window that empty request was half of the calls.
+                complete = True
                 break
-
-            # Confirm the ordering from the first full page we receive.
-            if not descending_confirmed and len(page_alerts) > 1:
-                first_modified = self.parse_modify_date(
-                    page_alerts[0].get("modifyDate")
-                )
-                last_modified = self.parse_modify_date(
-                    page_alerts[-1].get("modifyDate")
-                )
-                if first_modified and last_modified:
-                    descending_confirmed = first_modified >= last_modified
-
-            # Newest-first and this whole page predates our high-water mark:
-            # everything beyond it is older still.
-            if descending_confirmed and incremental:
-                newest_on_page = self.parse_modify_date(
-                    page_alerts[0].get("modifyDate")
-                )
-                if newest_on_page and newest_on_page < modified_after:
-                    logger.info(
-                        f"FortiSOAR._get_alerts() reached alerts older than the "
-                        f"high-water mark on page {page} for {tenant_name}, stopping"
-                    )
-                    break
-
-            if page >= FortiSOARConstants.MAX_PAGES:
-                logger.warning(
-                    f"FortiSOAR._get_alerts() hit the {FortiSOARConstants.MAX_PAGES} "
-                    f"page ceiling for {tenant_name} after {len(all_alerts)} alerts. "
-                    f"Stopping to avoid unbounded load on FortiSOAR; the remaining "
-                    f"alerts will be collected on the next run."
-                )
-                break
-
-            page += 1
+        else:
+            logger.warning(
+                f"FortiSOAR._get_alerts() {tenant_name}: stopped at the "
+                f"{FortiSOARConstants.MAX_PAGES}-page limit; the rest is "
+                f"collected on later runs"
+            )
 
         logger.info(
-            f"FortiSOAR._get_alerts() collected {len(all_alerts)} alerts across {page} pages for {tenant_name}"
+            f"FortiSOAR._get_alerts() {tenant_name}: {len(alerts)} alerts in "
+            f"{pages} request(s), complete={complete}, ascending={ascending}"
         )
-
-        # Return in the same structure expected by downstream consumers
-        return all_alerts
+        return AlertBatch(alerts=alerts, complete=complete, ascending=ascending)
 
     def transform_tenants(self, data, integration_id):
         """
@@ -547,12 +518,12 @@ class FortiSOAR:
                 incident_tta=incident_tta,
                 incident_ttn=incident_ttn,
                 incident_ttdn=incident_ttdn,
-                closing_user_id=closing_user_obj.get("itemValue")
-                if closing_user_obj
-                else None,
-                initial_notification=True
-                if initial_notification_value == "Yes"
-                else None,
+                closing_user_id=(
+                    closing_user_obj.get("itemValue") if closing_user_obj else None
+                ),
+                initial_notification=(
+                    True if initial_notification_value == "Yes" else None
+                ),
                 list_of_rules_offense=alert.get("listOfRulesOffense"),
                 configuration_item=alert.get("logSourceName"),
                 log_source_type=alert.get("logSourceType"),
@@ -616,9 +587,7 @@ class FortiSOAR:
         # Keep the last occurrence of each key, which is the most recent copy.
         deduplicated = {}
         for record in records:
-            deduplicated[
-                (record.account, record.db_id, record.integration_id)
-            ] = record
+            deduplicated[(record.account, record.db_id, record.integration_id)] = record
         duplicates = len(records) - len(deduplicated)
         if duplicates:
             logger.info(

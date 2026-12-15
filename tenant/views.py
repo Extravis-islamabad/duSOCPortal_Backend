@@ -51,7 +51,6 @@ from integration.models import (
     ThreatIntelligenceSubTypes,
 )
 from tenant.cortex_soar_tasks import sync_notes_for_incident
-from tenant.forti_soar_tasks import sync_forti_soar_alerts
 from tenant.models import (
     Alert,
     CorrelatedEventLog,
@@ -527,15 +526,6 @@ class DuFortiSOARTenantsListView(APIView):
                 {"error": f"An error occurred: {str(e)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
-
-
-class TestView(APIView):
-    # authentication_classes = [JWTAuthentication]
-    # permission_classes = [IsAdminUser]
-
-    def get(self, request):
-        sync_forti_soar_alerts()
-        return Response({"data": "data"}, status=status.HTTP_200_OK)
 
 
 class DateTimeStorageView(APIView):

@@ -193,7 +193,7 @@ services:
     # build:
     #   context: .
     #   dockerfile: Dockerfile
-    command: ["celery", "-A", "sockportal__backend", "worker", "-Q", "forti_soar", "--loglevel=info", "-E"]
+    command: ["celery", "-A", "sockportal__backend", "worker", "-Q", "forti_soar", "--concurrency=1", "--loglevel=info", "-E"]
     env_file:
       - .env
     restart: always

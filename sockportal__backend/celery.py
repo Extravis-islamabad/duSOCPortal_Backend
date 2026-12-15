@@ -111,7 +111,9 @@ app.conf.beat_schedule = {
     },
     "forti_soar_all_syc_tasks": {
         "task": "tenant.forti_soar_tasks.sync_forti_soar_data",
-        "schedule": crontab(minute="*/5"),
-        "options": {"queue": "forti_soar"},
+        # Every 15 minutes (FortiSOARConstants.SYNC_INTERVAL_MINUTES). Expires
+        # rather than piling up in the queue while the worker is stopped.
+        "schedule": crontab(minute="*/15"),
+        "options": {"queue": "forti_soar", "expires": 14 * 60},
     },
 }
